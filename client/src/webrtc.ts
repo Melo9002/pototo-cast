@@ -92,6 +92,17 @@ export class ScreenPeer {
     }
   }
 
+  /** Each viewer gets its own copy of the stream, so the budget shrinks as the room grows. */
+  async setMaxVideoBitrate(bitsPerSecond: number) {
+    for (const sender of this.senders) {
+      if (sender.track?.kind !== 'video') continue
+      const parameters = sender.getParameters()
+      if (!parameters.encodings?.length) continue
+      parameters.encodings.forEach((encoding) => { encoding.maxBitrate = bitsPerSecond })
+      await sender.setParameters(parameters).catch(() => {})
+    }
+  }
+
   close() {
     this.connection.onnegotiationneeded = null
     this.connection.close()

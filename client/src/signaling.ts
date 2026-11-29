@@ -1,16 +1,20 @@
+/** `to` addresses one friend; the server stamps relayed messages with `from`. */
+type Routed = { to?: string; from?: string }
+
 export type SignalMessage =
   | { type: 'join'; roomId: string }
-  | { type: 'joined' }
-  | { type: 'peer-ready'; polite: boolean }
-  | { type: 'description'; description: RTCSessionDescriptionInit }
-  | { type: 'ice-candidate'; candidate: RTCIceCandidateInit }
-  | { type: 'share-stopped' }
-  | { type: 'peer-left' }
-  | { type: 'room-full' }
+  | { type: 'joined'; id: string; max: number }
+  | { type: 'peer-ready'; peerId: string; polite: boolean }
+  | ({ type: 'description'; description: RTCSessionDescriptionInit } & Routed)
+  | ({ type: 'ice-candidate'; candidate: RTCIceCandidateInit } & Routed)
+  | ({ type: 'hello'; name: string } & Routed)
+  | ({ type: 'share-stopped' } & Routed)
+  | { type: 'peer-left'; peerId: string }
+  | { type: 'room-full'; max?: number }
   | { type: 'error'; message: string }
 
 export class RoomFullError extends Error {
-  constructor() { super('This room already has two people.') }
+  constructor(max?: number) { super(max ? `This room is full (${max} people max).` : 'This room is full.') }
 }
 
 const joinTimeoutMs = 20_000
@@ -36,7 +40,7 @@ export class SignalingClient {
         try { message = JSON.parse(event.data) as SignalMessage } catch { return }
         if (!joined) {
           if (message.type === 'joined') { joined = true; clearTimeout(timeout); resolve(); return }
-          if (message.type === 'room-full') { fail(new RoomFullError()); return }
+          if (message.type === 'room-full') { fail(new RoomFullError(message.max)); return }
           if (message.type === 'error') { fail(new Error(message.message)); return }
         }
         onMessage(message)

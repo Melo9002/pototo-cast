@@ -13,7 +13,9 @@ Made because Discord screen sharing was blocked in Brazil. 😤
 3. Choose what to share using your browser’s normal screen picker.
 4. Your friend opens the link and watches — that’s it. ✨
 
-It works both ways: your friend can share their game back to you, you can take turns, or you can both stream at once. If someone leaves or their connection hiccups, they can come back with the same link; nobody needs to refresh.
+It works both ways and for small groups: up to 6 people per room (you + 5 friends). Anyone can share their game, take turns, or several people can stream at once; viewers pick whose screen to watch. If someone leaves or their connection hiccups, they come back with the same link; nobody needs to refresh.
+
+Inside a room the stream fills the window: press **F** or double-click for fullscreen, and use the volume slider on the stream. While you share, a red **LIVE** bar shows how long you’ve been live and who can see you, and the browser tab says 🔴 LIVE. In Chrome and Edge, **📌 Pop out live badge** opens a tiny always-on-top window with the same info and a Stop button, so you can see you’re live while playing. It shows over borderless/windowed games; exclusive fullscreen games may cover it.
 
 Only the game picture and game sound are streamed. PototoCast never asks for your microphone, so voice stays on Discord.
 
@@ -78,7 +80,7 @@ Render's free service can sleep after inactivity, so the first connection may ta
 - The signal server must use **`wss://`** in production, not `ws://`.
 - PototoCast includes a STUN server to help most home connections meet each other.
 - Some office, mobile, university, or restrictive networks cannot make a direct WebRTC connection. For reliable sharing everywhere, add a TURN server (for example, self-hosted coturn or a hosted TURN service). Set the Actions variables `VITE_TURN_URLS` (comma-separated), `VITE_TURN_USERNAME` and `VITE_TURN_CREDENTIAL`, then redeploy. TURN relays video only when necessary, so it needs bandwidth, and these values are visible in the public site.
-- A room holds two people, and either or both can share. Cozy by design. 🛋️
+- A room holds up to 6 people (change `MAX_ROOM_SIZE` on the server). There’s no media server, so each sharer uploads a separate copy to every friend; PototoCast lowers the quality per viewer as the room grows (8 Mbps for one friend, down to 2.5 Mbps each). With a slow upload, smaller rooms look better. 🛋️
 
 ## Browser notes
 

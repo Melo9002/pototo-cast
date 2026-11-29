@@ -4,12 +4,12 @@ import { spawn } from 'node:child_process'
 import { WebSocket } from 'ws'
 import { createServer } from 'node:net'
 
-test('rooms relay signals only between two members', { timeout: 10000 }, async () => {
+test('rooms introduce everyone and relay signals to the right friend', { timeout: 15000 }, async () => {
   const probe = createServer()
   await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve))
   const port = probe.address().port
   await new Promise((resolve) => probe.close(resolve))
-  const server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], { cwd: process.cwd(), env: { ...process.env, PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] })
+  const server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], { cwd: process.cwd(), env: { ...process.env, PORT: String(port), MAX_ROOM_SIZE: '3' }, stdio: ['ignore', 'pipe', 'pipe'] })
   const clients = []
   try {
     await new Promise((resolve, reject) => {
@@ -25,31 +25,46 @@ test('rooms relay signals only between two members', { timeout: 10000 }, async (
       socket.on('message', (data) => { const message = JSON.parse(data.toString()); const next = waiting.shift(); next ? next(message) : messages.push(message) })
       await new Promise((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
       socket.send(JSON.stringify({ type: 'join', roomId }))
-      return { socket, next: () => messages.length ? Promise.resolve(messages.shift()) : new Promise((resolve) => waiting.push(resolve)) }
+      const next = () => messages.length ? Promise.resolve(messages.shift()) : new Promise((resolve) => waiting.push(resolve))
+      const silent = async () => { await new Promise((resolve) => setTimeout(resolve, 150)); assert.equal(messages.length, 0, `unexpected ${JSON.stringify(messages)}`) }
+      return { socket, next, silent, send: (message) => socket.send(JSON.stringify(message)) }
     }
+
     const a = await connect('room-a')
-    assert.equal((await a.next()).type, 'joined')
+    const joinedA = await a.next()
+    assert.equal(joinedA.type, 'joined')
     const b = await connect('room-a')
-    assert.equal((await b.next()).type, 'joined')
-    const readyA = await a.next()
-    const readyB = await b.next()
-    assert.deepEqual([readyA.type, readyA.polite], ['peer-ready', false])
-    assert.deepEqual([readyB.type, readyB.polite], ['peer-ready', true])
+    const joinedB = await b.next()
+    assert.deepEqual(await a.next(), { type: 'peer-ready', peerId: joinedB.id, polite: false })
+    assert.deepEqual(await b.next(), { type: 'peer-ready', peerId: joinedA.id, polite: true })
+
     const c = await connect('room-a')
-    assert.equal((await c.next()).type, 'room-full')
-    a.socket.send(JSON.stringify({ type: 'description', description: { type: 'offer', sdp: 'test' } }))
-    assert.equal((await b.next()).description.sdp, 'test')
-    b.socket.send(JSON.stringify({ type: 'description', description: { type: 'offer', sdp: 'from-b' } }))
-    assert.equal((await a.next()).description.sdp, 'from-b')
-    b.socket.send(JSON.stringify({ type: 'share-stopped' }))
-    assert.equal((await a.next()).type, 'share-stopped')
-    b.socket.send(JSON.stringify({ type: 'join-everyone-else', payload: 'ignored' }))
+    const joinedC = await c.next()
+    assert.equal((await a.next()).peerId, joinedC.id)
+    assert.equal((await b.next()).peerId, joinedC.id)
+    const introducedToC = [await c.next(), await c.next()].map((message) => message.peerId).sort()
+    assert.deepEqual(introducedToC, [joinedA.id, joinedB.id].sort())
+
+    const d = await connect('room-a')
+    assert.equal((await d.next()).type, 'room-full')
+
+    // Directed messages reach only their target, stamped with the sender.
+    a.send({ type: 'description', to: joinedC.id, description: { type: 'offer', sdp: 'for-c' } })
+    const atC = await c.next()
+    assert.equal(atC.description.sdp, 'for-c')
+    assert.equal(atC.from, joinedA.id)
+    await b.silent()
+
+    // Broadcasts reach everyone else.
+    b.send({ type: 'share-stopped' })
+    assert.deepEqual([(await a.next()).from, (await c.next()).from], [joinedB.id, joinedB.id])
+    b.send({ type: 'join-everyone-else', payload: 'ignored' })
+    await a.silent()
+
     b.socket.close()
-    assert.equal((await a.next()).type, 'peer-left')
-    const back = await connect('room-a')
-    assert.equal((await back.next()).type, 'joined')
-    assert.equal((await a.next()).type, 'peer-ready')
-    assert.equal((await back.next()).polite, true)
+    assert.deepEqual(await a.next(), { type: 'peer-left', peerId: joinedB.id })
+    assert.deepEqual(await c.next(), { type: 'peer-left', peerId: joinedB.id })
+
     const bad = await connect('../nope')
     assert.equal((await bad.next()).type, 'error')
     const health = await fetch(`http://127.0.0.1:${port}/health`)
