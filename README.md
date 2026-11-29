@@ -13,6 +13,10 @@ Made because Discord screen sharing was blocked in Brazil. 😤
 3. Choose what to share using your browser’s normal screen picker.
 4. Your friend opens the link and watches — that’s it. ✨
 
+It works both ways: your friend can share their game back to you, you can take turns, or you can both stream at once. If someone leaves or their connection hiccups, they can come back with the same link; nobody needs to refresh.
+
+Only the game picture and game sound are streamed. PototoCast never asks for your microphone, so voice stays on Discord.
+
 There are no accounts, profiles, databases, or video archives.
 
 ## How it works
@@ -38,14 +42,11 @@ npm run dev
 
 Open the Vite address printed in the terminal—usually `http://localhost:5173`.
 
-For a friend on the same Wi-Fi network, point the client at your computer rather than `localhost`:
-
-```powershell
-$env:VITE_SIGNALING_URL="ws://YOUR-LAN-IP:8787"
-npm run dev --workspace client
-```
+For a friend on the same Wi-Fi network, start Vite with `npm run dev --workspace client -- --host` and send them your LAN address. The page connects to the signaling server on the same host at port 8787 automatically. Note that browsers only allow screen sharing on `localhost` or HTTPS, so on the LAN your friend can watch but not share back. Use the GitHub Pages version for two-way streaming.
 
 ## Putting it online
+
+**Does it work on GitHub Pages? Yes, plus one tiny server.** GitHub Pages only hosts static files, so it can serve the website but cannot run the small signaling server that introduces two browsers to each other. That server needs its own free host (Render works; see below). Until it exists and `VITE_SIGNALING_URL` is set, the published site will just say it can’t reach the server.
 
 The frontend can live on GitHub Pages; the signaling server needs its own Node-compatible host.
 
@@ -60,7 +61,7 @@ The included workflow assumes the GitHub repository is named `pototo-cast`.
 
 Create a Render account and connect this GitHub repository. Choose **New → Blueprint** and select `pototo-cast`; the included `render.yaml` configures a free Node web service. Once it is live, copy its `https://...onrender.com` address and replace `https://` with `wss://`. In GitHub, open **Settings → Secrets and variables → Actions → Variables**, add `VITE_SIGNALING_URL` with that secure WebSocket address, then run the Pages workflow again from the Actions tab. The address is public configuration, not a secret.
 
-Render's free service can sleep after inactivity, so the first connection may take time. This prototype needs a single instance because rooms are held in memory. A TURN server is still optional and separate.
+Render's free service can sleep after inactivity, so the first connection may take up to a minute. The site wakes it up and keeps retrying on its own. This prototype needs a single instance because rooms are held in memory. A TURN server is still optional and separate.
 
 > **Easy mode for friends:** once the GitHub Pages deployment has finished, send them your Pages address (normally `https://melo9002.github.io/pototo-cast/`). They never need Node, npm, or a download—only a modern browser. You still need to configure the signaling address first, otherwise the website cannot connect people into a room.
 
@@ -69,12 +70,24 @@ Render's free service can sleep after inactivity, so the first connection may ta
 - Production needs HTTPS for browser screen capture—GitHub Pages provides it.
 - The signal server must use **`wss://`** in production, not `ws://`.
 - PototoCast includes a STUN server to help most home connections meet each other.
-- Some office, mobile, university, or restrictive networks cannot make a direct WebRTC connection. For reliable sharing everywhere, add a TURN server (for example, self-hosted coturn) to `client/src/webrtc.ts`. TURN relays video only when necessary, so it needs bandwidth.
-- A room currently supports one sharer and one viewer. Cozy by design. 🛋️
+- Some office, mobile, university, or restrictive networks cannot make a direct WebRTC connection. For reliable sharing everywhere, add a TURN server (for example, self-hosted coturn or a hosted TURN service). Set the Actions variables `VITE_TURN_URLS` (comma-separated), `VITE_TURN_USERNAME` and `VITE_TURN_CREDENTIAL`, then redeploy. TURN relays video only when necessary, so it needs bandwidth, and these values are visible in the public site.
+- A room holds two people, and either or both can share. Cozy by design. 🛋️
 
 ## Browser notes
 
-Your browser controls the sharing permission and which screen/window/tab may be selected. Audio availability varies by browser and operating system; PototoCast is focused on the video side, so Discord remains perfect for voice.
+**Use Chrome or Edge (or another Chromium browser) to share.** Anyone can *watch* in any modern browser.
+
+| Sharing from | Game picture | Game sound |
+| --- | --- | --- |
+| Chrome / Edge on Windows | ✅ | ✅ pick **Entire screen** and turn on **Share system audio** |
+| Chrome / Edge, a browser tab | ✅ | ✅ tab audio |
+| Chrome / Edge, a single window | ✅ | ❌ browsers can’t capture one window’s sound |
+| Firefox | ✅ | ❌ |
+| Safari / phones | limited or none | ❌ |
+
+**Heads-up about Discord echo:** “system audio” is everything your PC plays, including your friends’ voices from Discord, so they may hear themselves with a delay. To avoid that, send Discord’s output to a different device than your default one (Discord → Voice & Video → Output Device), for example your headset while the game uses the default speakers, or vice versa. Only the default device is captured.
+
+Streams aim for up to 60 fps and are tuned for motion rather than crisp still text. Browsers start the video muted if they block autoplay with sound; click **🔊 Click for sound** when it appears. Double-click the video for fullscreen.
 
 ## Stack
 

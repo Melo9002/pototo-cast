@@ -39,3 +39,15 @@ code { background: #3a306f; color: #fff6cf; }.status-dot { background: #6be7ab; 
 .screen-top, .screen-bottom { color: #eee6ff; }.screen-top i { background: #ff777f; }.screen-top i:nth-child(2) { background: #ffca4a; }.screen-top i:nth-child(3) { background: #6be7ab; }
 .viewer { background: #463587; border-color: #6955b0; }.placeholder { color: #f1e8ff; }.placeholder strong { color: #fff6dc; }
 .waiting { color: #ffe298; background: #292052; }.mascot { filter: drop-shadow(0 7px 8px #18103b99); }
+
+/* Two-way rooms: self preview, unmute prompt, friend badge. */
+.viewer { position: relative; }
+.viewer > video, .viewer > .placeholder { grid-area: 1 / 1; }
+.self-view { position: absolute; right: .7rem; bottom: .7rem; width: min(30%, 220px); margin: 0; border: 2px solid #ffca4a; border-radius: 10px; overflow: hidden; box-shadow: 0 6px 18px #09061f99; background: #211c24; }
+.self-view video { display: block; height: auto; aspect-ratio: 16 / 10; }
+.self-view figcaption { position: absolute; left: .4rem; top: .35rem; padding: .15rem .45rem; border-radius: 99px; background: #b83c60; color: #fff; font-size: .6rem; font-weight: 900; letter-spacing: .06em; text-transform: uppercase; }
+.unmute { position: absolute; top: .8rem; left: 50%; transform: translateX(-50%); padding: .6rem 1rem; }
+.unmute:hover { transform: translateX(-50%) translateY(-2px); }
+.quiet { background: transparent; border-color: #4d467d; color: #dad2f5; }
+.friend-badge { margin-left: .6rem; padding: .2rem .55rem; border-radius: 99px; background: #6be7ab; color: #171339; font-size: .7rem; font-weight: 900; }
+.tip { margin: 1rem 0 0; max-width: 460px; padding: .7rem .9rem; border-radius: 12px; background: #292052; color: #dad2f5; font-size: .78rem; line-height: 1.55; }.tip b { color: #ffca4a; }
