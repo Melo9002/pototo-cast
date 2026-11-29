@@ -57,9 +57,16 @@ The frontend can live on GitHub Pages; the signaling server needs its own Node-c
 
 The included workflow assumes the GitHub repository is named `pototo-cast`.
 
-### Deploy signaling on Render
+### Deploy signaling on Render (one click)
 
-Create a Render account and connect this GitHub repository. Choose **New → Blueprint** and select `pototo-cast`; the included `render.yaml` configures a free Node web service. Once it is live, copy its `https://...onrender.com` address and replace `https://` with `wss://`. In GitHub, open **Settings → Secrets and variables → Actions → Variables**, add `VITE_SIGNALING_URL` with that secure WebSocket address, then run the Pages workflow again from the Actions tab. The address is public configuration, not a secret.
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Melo9002/pototo-cast)
+
+1. Click the button above and sign in to Render with GitHub. It reads the included `render.yaml` and sets up a free service called `pototo-cast-signaling`; just confirm it.
+2. When the service shows **Live**, copy its `https://…onrender.com` address and change `https://` to `wss://`.
+3. In GitHub, open **Settings → Secrets and variables → Actions → Variables** and add `VITE_SIGNALING_URL` with that `wss://` address. It is public configuration, not a secret.
+4. Open **Actions → Deploy frontend to GitHub Pages → Run workflow**. Done! Share your Pages link.
+
+> Made your own copy of PototoCast? Point the button at your repository by changing the `repo=` part of its link to your GitHub URL. Or skip the button: in Render choose **New → Blueprint** and pick your repository.
 
 Render's free service can sleep after inactivity, so the first connection may take up to a minute. The site wakes it up and keeps retrying on its own. This prototype needs a single instance because rooms are held in memory. A TURN server is still optional and separate.
 
