@@ -66,7 +66,10 @@ export function RoomView({ roomId, name, onName, quality, onQuality, lang, onLan
 
   const first = useRef(true)
   useEffect(() => { if (first.current) { first.current = false; return } void room.current?.setQuality(quality) }, [quality])
-  useEffect(() => { room.current?.setName(name) }, [name])
+  useEffect(() => {
+    const timer = setTimeout(() => room.current?.setName(name), 500)
+    return () => clearTimeout(timer)
+  }, [name])
 
   // Test hook for the browser integration tests (development builds only).
   useEffect(() => { if (import.meta.env.DEV) Object.assign(window, { __pototo: { room: room.current, snapshot } }) }, [snapshot])

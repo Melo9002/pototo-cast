@@ -96,7 +96,8 @@ export function Stage({ snapshot, onWatch, onInvite, canShare, onShare, celebrat
     const onChange = () => setFullscreen(Boolean(document.fullscreenElement))
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement
-      if (target.closest('input, textarea, select, [contenteditable="true"]') || event.ctrlKey || event.metaKey || event.altKey) return
+      // Stream shortcuts are off while typing or while a panel (settings, details) is open.
+      if (target.closest('input, textarea, select, [contenteditable="true"], [aria-modal="true"]') || document.querySelector('[aria-modal="true"]') || event.ctrlKey || event.metaKey || event.altKey) return
       if (event.key === 'f' || event.key === 'F') { event.preventDefault(); toggleFullscreen() }
       if ((event.key === 'm' || event.key === 'M') && !showingSelf) setMuted((value) => !value)
     }

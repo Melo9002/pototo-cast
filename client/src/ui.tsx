@@ -66,14 +66,30 @@ export function Sheet({ title, onClose, children, className = '' }: { title: str
   const { t } = useI18n()
   const titleId = useId()
   const panel = useRef<HTMLDivElement>(null)
+  // The room re-renders every couple of seconds (live stats). Keep the latest onClose in a
+  // ref so the focus handling below runs once per opening, not on every re-render.
+  const close = useRef(onClose)
+  close.current = onClose
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
-    panel.current?.querySelector<HTMLElement>('button, input, select, [tabindex]')?.focus()
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
+    const focusables = () => [...(panel.current?.querySelectorAll<HTMLElement>('button, input, select, textarea, [tabindex]:not([tabindex="-1"])') ?? [])].filter((element) => !element.hasAttribute('disabled'))
+    // Start on the first real field, not the close button.
+    const first = panel.current?.querySelector<HTMLElement>('.sheet-body input, .sheet-body select, .sheet-body button') ?? focusables()[0]
+    first?.focus()
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !(event.target instanceof HTMLSelectElement)) { close.current(); return }
+      if (event.key !== 'Tab') return
+      // Keep Tab inside the panel while it's open.
+      const list = focusables()
+      if (!list.length) return
+      const index = list.indexOf(document.activeElement as HTMLElement)
+      if (event.shiftKey && index <= 0) { event.preventDefault(); list[list.length - 1].focus() }
+      else if (!event.shiftKey && index === list.length - 1) { event.preventDefault(); list[0].focus() }
+    }
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('keydown', onKey); previous?.focus?.() }
-  }, [onClose])
-  return <div className="sheet-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+  }, [])
+  return <div className="sheet-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close.current() }}>
     <div ref={panel} className={`sheet ${className}`} role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <header className="sheet-head"><h2 id={titleId}>{title}</h2><button className="icon-button" onClick={onClose} aria-label={t('close')}>×</button></header>
       <div className="sheet-body">{children}</div>
