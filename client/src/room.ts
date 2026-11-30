@@ -1,53 +1,150 @@
-import { RoomFullError, SignalingClient, wakeSignalingServer, type SignalMessage } from './signaling'
+import { InvalidRoomError, RoomFullError, RoomLockedError, SignalingClient, wakeSignalingServer, type SignalMessage } from './signaling'
 import { ScreenPeer } from './webrtc'
+import { captureConstraints, perViewerBitrate, saveQuality, scaleDownFactor, type QualitySettings } from './quality'
+import type { PeerStats } from './stats'
 
-export interface Friend { peerId: string; name: string; sharing: boolean }
-export interface RemoteShare { peerId: string; name: string; stream: MediaStream }
+/** Connection to the PototoCast server (finding friends), not the video itself. */
+export type SignalingState = 'connecting' | 'online' | 'retrying' | 'full' | 'locked' | 'invalid'
+/** The direct browser-to-browser connection with one friend. */
+export type MediaState = 'connecting' | 'connected' | 'reconnecting' | 'failed'
 
-export interface RoomEvents {
-  status(text: string): void
-  /** True only while this browser is actually in the room on the server. */
-  connected(online: boolean): void
-  friends(friends: Friend[]): void
-  shares(shares: RemoteShare[]): void
-  localStream(stream: MediaStream | undefined): void
+export interface PeerView {
+  id: string
+  name: string
+  media: MediaState
+  /** Their screen, once tracks arrived and until they stop sharing. */
+  stream?: MediaStream
+  /** They told us they want our screen right now. */
+  watchingMe: boolean
+  /** We're sharing, they want it, and our video bytes are measurably reaching the network. */
+  receivingMe: boolean
+  stats?: PeerStats
 }
 
-type PeerEntry = { peer: ScreenPeer; name: string; order: number; stream?: MediaStream }
+export interface LocalShare {
+  stream: MediaStream
+  /** "monitor", "window" or "browser" when the browser says so. */
+  surface?: string
+  hasAudio: boolean
+  startedAt: number
+  width?: number
+  height?: number
+  frameRate?: number
+}
+
+export interface RoomSnapshot {
+  signaling: SignalingState
+  retryInSeconds?: number
+  max: number
+  locked: boolean
+  peers: PeerView[]
+  local?: LocalShare
+  quality: QualitySettings
+  /** Peer id whose screen we're watching, "self" for our own preview, or undefined for nothing. */
+  watching?: string
+}
+
+export type RoomEvent =
+  | { type: 'friend-joined'; name: string }
+  | { type: 'friend-left'; name: string }
+  | { type: 'first-connection'; name: string }
+  | { type: 'capture-ended' }
+  | { type: 'lock-changed'; locked: boolean; byMe: boolean; name?: string }
+  | { type: 'media-failed'; name: string }
+  | { type: 'signal-error' }
+
+type PeerEntry = {
+  peer: ScreenPeer
+  name: string
+  order: number
+  media: MediaState
+  stream?: MediaStream
+  watchingMe: boolean
+  /** What we last told them about watching their screen. */
+  sentWatch?: boolean
+  everConnected: boolean
+  stats?: PeerStats
+  disconnectTimer?: ReturnType<typeof setTimeout>
+}
 
 const retryDelaysMs = [1000, 2000, 4000, 8000, 15000]
+const statsIntervalMs = 2000
 const maxNameLength = 24
 
-/** Split an upload budget across viewers: 8 Mbps for one friend, never below 2.5 Mbps. */
-function videoBitrateFor(viewers: number) {
-  return Math.round(Math.max(2_500_000, Math.min(8_000_000, 12_000_000 / Math.max(viewers, 1))))
+export function cleanName(name: string) {
+  return name.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim().slice(0, maxNameLength)
 }
 
-export function cleanName(name: string) {
-  return name.replace(/\s+/g, ' ').trim().slice(0, maxNameLength)
+function mediaStateOf(state: RTCPeerConnectionState): MediaState {
+  if (state === 'connected') return 'connected'
+  if (state === 'disconnected') return 'reconnecting'
+  if (state === 'failed' || state === 'closed') return 'failed'
+  return 'connecting'
 }
 
 /**
- * Everything about being in a room: the signaling socket (with automatic reconnects),
- * one WebRTC connection per friend, and this person's own screen. Everyone is equal;
- * anyone can share, watch, or both.
+ * Everything about being in a room: the signaling socket (with automatic reconnects), one
+ * WebRTC connection per friend, this person's own screen, who watches what, and live stats.
+ * Everyone is equal; anyone can share, watch, or both.
  */
 export class Room {
   private signaling?: SignalingClient
   private peers = new Map<string, PeerEntry>()
-  private screen?: MediaStream
+  private local?: LocalShare
+  private state: SignalingState = 'connecting'
+  private retryInSeconds?: number
+  private max = 6
+  private locked = false
+  private watching?: string
+  /** True when the person picked what to watch; otherwise we follow whoever is sharing. */
+  private pinned = false
+  private selfId?: string
   private hasJoined = false
-  private online = false
   private closed = false
   private retries = 0
   private joinCounter = 0
   private retryTimer?: ReturnType<typeof setTimeout>
+  private statsTimer?: ReturnType<typeof setInterval>
+  private listeners = new Set<(snapshot: RoomSnapshot) => void>()
+  private eventListeners = new Set<(event: RoomEvent) => void>()
+  private readonly onOnline = () => this.wake()
+  private readonly onVisible = () => { if (document.visibilityState === 'visible') this.wake() }
 
-  constructor(readonly id: string, private readonly url: string, private name: string, private readonly events: RoomEvents) {}
+  constructor(readonly id: string, private readonly url: string, private name: string, private quality: QualitySettings) {}
+
+  subscribe(listener: (snapshot: RoomSnapshot) => void) {
+    this.listeners.add(listener)
+    listener(this.snapshot())
+    return () => { this.listeners.delete(listener) }
+  }
+
+  onEvent(listener: (event: RoomEvent) => void) {
+    this.eventListeners.add(listener)
+    return () => { this.eventListeners.delete(listener) }
+  }
 
   start() {
     wakeSignalingServer(this.url)
+    window.addEventListener('online', this.onOnline)
+    document.addEventListener('visibilitychange', this.onVisible)
+    this.statsTimer = setInterval(() => void this.collectStats(), statsIntervalMs)
     void this.connect()
+  }
+
+  leave() {
+    this.closed = true
+    clearTimeout(this.retryTimer)
+    clearInterval(this.statsTimer)
+    window.removeEventListener('online', this.onOnline)
+    document.removeEventListener('visibilitychange', this.onVisible)
+    this.stopTracks()
+    this.local = undefined
+    this.peers.forEach((entry) => this.disposePeer(entry))
+    this.peers.clear()
+    this.signaling?.close()
+    this.signaling = undefined
+    this.listeners.clear()
+    this.eventListeners.clear()
   }
 
   setName(name: string) {
@@ -55,147 +152,214 @@ export class Room {
     this.peers.forEach((_, peerId) => this.signaling?.send({ type: 'hello', to: peerId, name: this.name }))
   }
 
+  /** Choose whose screen to watch ("self" shows your own preview). Unwatched sharers pause. */
+  setWatching(target: string | undefined) {
+    this.watching = target
+    this.pinned = target !== undefined
+    this.syncWatching()
+    this.emit()
+  }
+
+  setLocked(locked: boolean) {
+    this.signaling?.send({ type: 'lock', locked })
+  }
+
+  async setQuality(quality: QualitySettings) {
+    this.quality = quality
+    saveQuality(quality)
+    const video = this.local?.stream.getVideoTracks()[0]
+    if (video) {
+      // Re-aim the capture itself (no new picker); the encoder plan below covers what it can't.
+      await video.applyConstraints(captureConstraints(quality)).catch(() => {})
+      this.refreshLocalSettings()
+    }
+    this.updatePlans()
+    this.emit()
+  }
+
   async shareScreen() {
-    // Screen/tab/system sound only. The microphone is never requested; voice stays on Discord.
     const options = {
-      video: { frameRate: { ideal: 60, max: 60 } },
-      // Voice-call processing makes game sound and music worse, so switch it all off.
+      video: captureConstraints(this.quality),
+      // Screen/tab/system sound only; the microphone is never requested. Voice-call
+      // processing makes game audio worse, so it is switched off.
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false },
       systemAudio: 'include',
       selfBrowserSurface: 'exclude',
       surfaceSwitching: 'include',
+      monitorTypeSurfaces: 'include',
     }
     const stream = await navigator.mediaDevices.getDisplayMedia(options as DisplayMediaStreamOptions)
     if (this.closed) { stream.getTracks().forEach((track) => track.stop()); return }
     const [video] = stream.getVideoTracks()
-    // Games are about motion: prefer a smooth frame rate over pixel-perfect stills.
-    if (video && 'contentHint' in video) video.contentHint = 'motion'
+    if (!video) { stream.getTracks().forEach((track) => track.stop()); throw new DOMException('No video track', 'NotFoundError') }
+    // Games are about motion: prefer smooth frames over pixel-perfect stills.
+    if ('contentHint' in video) video.contentHint = 'motion'
     stream.getAudioTracks().forEach((track) => { if ('contentHint' in track) track.contentHint = 'music' })
-    video?.addEventListener('ended', () => { if (this.screen === stream) this.stopSharing() })
-    this.screen?.getTracks().forEach((track) => track.stop())
-    this.screen = stream
-    this.peers.forEach(({ peer }) => peer.setScreen(stream))
-    this.tuneBitrate()
-    this.events.localStream(stream)
-    this.report()
+    video.addEventListener('ended', () => {
+      if (this.local?.stream !== stream) return
+      this.stopSharing()
+      this.notify({ type: 'capture-ended' })
+    })
+    const previous = this.local?.stream
+    this.local = { stream, hasAudio: stream.getAudioTracks().length > 0, startedAt: this.local?.startedAt ?? Date.now() }
+    this.refreshLocalSettings()
+    this.updatePlans()
+    this.syncWatching()
+    await Promise.all([...this.peers.values()].map(({ peer }) => peer.setScreen(stream)))
+    // Stop the old capture only after every friend switched over, so the stream never blinks off.
+    previous?.getTracks().forEach((track) => track.stop())
+    this.emit()
   }
 
   stopSharing() {
-    if (!this.screen) return
-    this.screen.getTracks().forEach((track) => track.stop())
-    this.screen = undefined
-    this.peers.forEach(({ peer }) => peer.setScreen(undefined))
+    if (!this.local) return
+    this.stopTracks()
+    this.local = undefined
+    this.peers.forEach(({ peer }) => void peer.setScreen(undefined))
     this.signaling?.send({ type: 'share-stopped' })
-    this.events.localStream(undefined)
-    this.report()
+    if (this.watching === 'self') { this.watching = undefined; this.pinned = false }
+    this.syncWatching()
+    this.emit()
   }
 
-  leave() {
-    this.closed = true
-    clearTimeout(this.retryTimer)
-    this.screen?.getTracks().forEach((track) => track.stop())
-    this.screen = undefined
-    this.closeAllPeers()
-    this.signaling?.close()
-    this.signaling = undefined
+  /** The tab woke up or the network came back: check the socket and retry right away. */
+  wake() {
+    if (this.closed) return
+    if (this.state === 'retrying') {
+      clearTimeout(this.retryTimer)
+      this.retries = 0
+      void this.connect()
+      return
+    }
+    this.signaling?.probe()
+    this.peers.forEach((entry) => { if (entry.media !== 'connected' && !entry.peer.polite) entry.peer.restartIce() })
   }
 
-  private setOnline(online: boolean) {
-    if (this.online === online) return
-    this.online = online
-    this.events.connected(online)
+  private stopTracks() {
+    this.local?.stream.getTracks().forEach((track) => track.stop())
   }
+
+  private refreshLocalSettings() {
+    const video = this.local?.stream.getVideoTracks()[0]
+    if (!this.local || !video) return
+    const settings = video.getSettings() as MediaTrackSettings & { displaySurface?: string }
+    this.local.surface = settings.displaySurface
+    this.local.width = settings.width
+    this.local.height = settings.height
+    this.local.frameRate = settings.frameRate
+  }
+
+  // ---- signaling ---------------------------------------------------------------------------
 
   private async connect() {
     if (this.closed) return
     const client = new SignalingClient()
     this.signaling = client
-    if (this.retries === 0) this.events.status(this.hasJoined ? 'Reconnecting to the room…' : 'Connecting to the room…')
+    if (this.retries === 0) this.setState('connecting')
     try {
-      await client.connect(this.url, this.id, (message) => this.onSignal(message), () => this.onDisconnect(client))
+      const joined = await client.connect(this.url, this.id, (message) => this.onSignal(message), () => this.onDisconnect(client))
+      if (this.closed) { client.close(); return }
+      this.max = joined.max
+      this.locked = Boolean(joined.locked)
+      this.selfId = joined.id
     } catch (error) {
       if (this.closed || this.signaling !== client) return
       this.signaling = undefined
-      // A fresh visitor finding a full room should be told so. After a reconnect the
-      // "full" room is usually our own stale socket that the server has not dropped yet.
-      if (error instanceof RoomFullError && !this.hasJoined) {
-        this.events.status(`${error.message} Ask for a new link.`)
-        return
-      }
+      if (error instanceof InvalidRoomError) { this.setState('invalid'); return }
+      if (error instanceof RoomLockedError) { this.setState('locked'); return }
+      // A fresh visitor finding a full room should be told. After a reconnect the "full"
+      // room is usually our own stale socket that the server hasn't dropped yet.
+      if (error instanceof RoomFullError && !this.hasJoined) { if (error.max) this.max = error.max; this.setState('full'); return }
       this.scheduleReconnect()
       return
     }
-    if (this.closed) { client.close(); return }
     this.hasJoined = true
     this.retries = 0
-    this.setOnline(true)
-    this.report()
+    this.retryInSeconds = undefined
+    this.setState('online')
+  }
+
+  private setState(state: SignalingState) {
+    this.state = state
+    this.emit()
   }
 
   private scheduleReconnect() {
-    this.setOnline(false)
     const delay = retryDelaysMs[Math.min(this.retries, retryDelaysMs.length - 1)]
     this.retries += 1
-    const seconds = Math.round(delay / 1000)
-    this.events.status(`Can’t reach the PototoCast server yet. It may be waking up, so trying again in ${seconds}s…`)
+    this.retryInSeconds = Math.round(delay / 1000)
     if (this.retries === 1) wakeSignalingServer(this.url)
+    this.setState('retrying')
     this.retryTimer = setTimeout(() => void this.connect(), delay)
   }
 
   private onDisconnect(client: SignalingClient) {
     if (this.closed || this.signaling !== client) return
     this.signaling = undefined
-    // The server tells everyone we left; we'll be reintroduced to whoever is still here.
-    this.closeAllPeers()
+    // The server tells everyone we left, and reintroduces us to whoever is still here.
+    this.peers.forEach((entry) => this.disposePeer(entry))
+    this.peers.clear()
     this.scheduleReconnect()
   }
 
   private onSignal(message: SignalMessage) {
     void this.handleSignal(message).catch((error) => {
       console.warn('Signal handling failed', error)
-      this.events.status('Something went wrong connecting to a friend. Try leaving and rejoining the room.')
+      this.notify({ type: 'signal-error' })
     })
   }
 
   private async handleSignal(message: SignalMessage) {
     switch (message.type) {
-      case 'peer-ready': {
-        const { peerId } = message
-        this.closePeer(peerId)
-        const peer = new ScreenPeer(
-          message.polite,
-          (signal) => this.signaling?.send({ ...signal, to: peerId } as SignalMessage),
-          (stream) => this.setRemote(peerId, stream),
-          (state) => this.onPeerState(peerId, peer, state),
-        )
-        this.peers.set(peerId, { peer, name: 'Friend', order: ++this.joinCounter })
-        this.signaling?.send({ type: 'hello', to: peerId, name: this.name })
-        if (this.screen) peer.setScreen(this.screen)
-        this.tuneBitrate()
-        this.emit()
-        return
-      }
+      case 'peer-ready': return this.addPeer(message.peerId, message.polite)
       case 'description': await this.entry(message.from)?.peer.handleDescription(message.description); return
       case 'ice-candidate': await this.entry(message.from)?.peer.handleCandidate(message.candidate); return
       case 'hello': {
         const entry = this.entry(message.from)
-        if (entry) { entry.name = cleanName(String(message.name)) || 'Friend'; this.emit() }
+        if (!entry) return
+        const first = entry.name === ''
+        entry.name = cleanName(String(message.name)) || '🥔'
+        if (first) this.notify({ type: 'friend-joined', name: entry.name })
+        this.emit()
+        return
+      }
+      case 'watch': {
+        const entry = this.entry(message.from)
+        if (!entry || entry.watchingMe === message.watching) return
+        entry.watchingMe = message.watching
+        this.updatePlans()
+        this.emit()
         return
       }
       case 'share-stopped': {
         const entry = this.entry(message.from)
-        if (entry) { entry.stream = undefined; this.emit() }
+        if (!entry) return
+        entry.stream = undefined
+        entry.sentWatch = undefined
+        this.syncWatching()
+        this.emit()
+        return
+      }
+      case 'room-state': {
+        if (this.locked === message.locked) return
+        this.locked = message.locked
+        const byMe = message.by === this.selfId
+        this.notify({ type: 'lock-changed', locked: message.locked, byMe, name: byMe ? undefined : this.peers.get(message.by ?? '')?.name })
+        this.emit()
         return
       }
       case 'peer-left': {
-        const name = this.peers.get(message.peerId)?.name
-        this.closePeer(message.peerId)
-        this.tuneBitrate()
+        const entry = this.peers.get(message.peerId)
+        if (!entry) return
+        this.disposePeer(entry)
+        this.peers.delete(message.peerId)
+        if (entry.name) this.notify({ type: 'friend-left', name: entry.name })
+        this.syncWatching()
+        this.updatePlans()
         this.emit()
-        if (name) this.events.status(`${name} left. They can come back with the same link.`)
         return
       }
-      case 'error': this.events.status(message.message); return
+      default: return
     }
   }
 
@@ -203,59 +367,145 @@ export class Room {
     return peerId ? this.peers.get(peerId) : undefined
   }
 
+  // ---- friends -----------------------------------------------------------------------------
+
+  private addPeer(peerId: string, polite: boolean) {
+    const old = this.peers.get(peerId)
+    if (old) this.disposePeer(old)
+    const peer = new ScreenPeer(
+      polite,
+      (signal) => this.signaling?.send({ ...signal, to: peerId } as SignalMessage),
+      (stream) => this.onRemoteStream(peerId, peer, stream),
+      (state) => this.onPeerState(peerId, peer, state),
+    )
+    // Name arrives with their "hello"; '' marks "not introduced yet".
+    const entry: PeerEntry = { peer, name: old?.name ?? '', order: old?.order ?? ++this.joinCounter, media: 'connecting', watchingMe: true, everConnected: false }
+    this.peers.set(peerId, entry)
+    this.signaling?.send({ type: 'hello', to: peerId, name: this.name })
+    // The newcomer's side opens a tiny data channel so the direct connection is set up (and
+    // measurable) even before anyone shares. Screens then start much faster.
+    if (!polite) peer.connection.createDataChannel('pototo')
+    if (this.local) void peer.setScreen(this.local.stream)
+    this.updatePlans()
+    this.emit()
+  }
+
+  private onRemoteStream(peerId: string, peer: ScreenPeer, stream: MediaStream) {
+    const entry = this.peers.get(peerId)
+    if (!entry || entry.peer !== peer) return
+    if (entry.stream !== stream) entry.stream = stream
+    this.syncWatching()
+    this.emit()
+  }
+
   private onPeerState(peerId: string, peer: ScreenPeer, state: RTCPeerConnectionState) {
     const entry = this.peers.get(peerId)
-    if (entry?.peer !== peer) return
-    if (state === 'failed') this.events.status(`Could not connect directly to ${entry.name}. Their network may need a TURN server (see the README).`)
-    else if (state === 'connected') { void peer.setMaxVideoBitrate(videoBitrateFor(this.peers.size)); this.report() }
-  }
-
-  private setRemote(peerId: string, stream: MediaStream) {
-    const entry = this.peers.get(peerId)
-    if (!entry || entry.stream === stream) return
-    entry.stream = stream
+    if (!entry || entry.peer !== peer) return
+    entry.media = mediaStateOf(state)
+    clearTimeout(entry.disconnectTimer)
+    if (state === 'connected' && !entry.everConnected) {
+      entry.everConnected = true
+      this.notify({ type: 'first-connection', name: entry.name })
+    }
+    if (state === 'failed') {
+      // One side restarts ICE; perfect negotiation sorts out the rest.
+      if (!peer.polite) peer.restartIce()
+      this.notify({ type: 'media-failed', name: entry.name })
+    }
+    if (state === 'disconnected') {
+      entry.disconnectTimer = setTimeout(() => {
+        if (entry.media === 'reconnecting' && !peer.polite) peer.restartIce()
+      }, 4000)
+    }
+    this.updatePlans()
     this.emit()
   }
 
-  private tuneBitrate() {
-    const bitrate = videoBitrateFor(this.peers.size)
-    this.peers.forEach(({ peer }) => void peer.setMaxVideoBitrate(bitrate))
+  private disposePeer(entry: PeerEntry) {
+    clearTimeout(entry.disconnectTimer)
+    entry.peer.close()
   }
 
-  private closePeer(peerId: string) {
-    this.peers.get(peerId)?.peer.close()
-    this.peers.delete(peerId)
+  /**
+   * Make sure exactly the screen we're looking at is flowing to us: tell every sharer whether
+   * we're watching them, and pick a sensible screen automatically when ours went away.
+   */
+  private syncWatching() {
+    const sharers = [...this.peers.entries()].filter(([, entry]) => entry.stream).sort(([, a], [, b]) => a.order - b.order)
+    const current = this.watching
+    const stillThere = current === 'self' ? Boolean(this.local) : sharers.some(([id]) => id === current)
+    const autoSelf = current === 'self' && !this.pinned && sharers.length > 0
+    if (!stillThere || autoSelf) {
+      this.pinned = false
+      this.watching = sharers[0]?.[0] ?? (this.local ? 'self' : undefined)
+    }
+    for (const [id, entry] of this.peers) {
+      if (!entry.stream) continue
+      const want = this.watching === id
+      if (entry.sentWatch === want) continue
+      entry.sentWatch = want
+      this.signaling?.send({ type: 'watch', to: id, watching: want })
+    }
   }
 
-  private closeAllPeers() {
-    this.peers.forEach(({ peer }) => peer.close())
-    this.peers.clear()
-    this.emit()
+  /** Recompute each friend's send plan: paused if unwatched, budget split across real viewers. */
+  private updatePlans() {
+    const local = this.local
+    if (!local) return
+    const viewers = [...this.peers.values()].filter((entry) => entry.watchingMe && entry.media !== 'failed')
+    const bitrate = perViewerBitrate(this.quality, viewers.length)
+    const scale = scaleDownFactor(this.quality, local.width, local.height)
+    this.peers.forEach((entry) => void entry.peer.setPlan({
+      active: entry.watchingMe,
+      videoBitrate: bitrate,
+      frameRate: this.quality.frameRate,
+      scaleDownBy: scale,
+    }))
+  }
+
+  private async collectStats() {
+    if (this.closed) return
+    const before = this.local ? `${this.local.width}x${this.local.height}` : ''
+    this.refreshLocalSettings()
+    if (this.local && `${this.local.width}x${this.local.height}` !== before) this.updatePlans()
+    await Promise.all([...this.peers.values()].map(async (entry) => {
+      if (entry.media === 'failed') return
+      try { entry.stats = await entry.peer.readStats() } catch { entry.stats = undefined }
+    }))
+    if (!this.closed) this.emit()
+  }
+
+  // ---- output ------------------------------------------------------------------------------
+
+  private snapshot(): RoomSnapshot {
+    const peers = [...this.peers.entries()].sort(([, a], [, b]) => a.order - b.order).map(([id, entry]): PeerView => ({
+      id,
+      name: entry.name,
+      media: entry.media,
+      stream: entry.stream,
+      watchingMe: entry.watchingMe,
+      receivingMe: Boolean(this.local && entry.watchingMe && entry.media === 'connected' && entry.stats?.sending?.flowing),
+      stats: entry.stats,
+    }))
+    return {
+      signaling: this.state,
+      retryInSeconds: this.retryInSeconds,
+      max: this.max,
+      locked: this.locked,
+      peers,
+      local: this.local ? { ...this.local } : undefined,
+      quality: this.quality,
+      watching: this.watching,
+    }
   }
 
   private emit() {
-    const ordered = [...this.peers.entries()].sort(([, a], [, b]) => a.order - b.order)
-    this.events.friends(ordered.map(([peerId, entry]) => ({ peerId, name: entry.name, sharing: Boolean(entry.stream) })))
-    this.events.shares(ordered.flatMap(([peerId, entry]) => entry.stream ? [{ peerId, name: entry.name, stream: entry.stream }] : []))
-    this.report()
+    if (this.closed) return
+    const snapshot = this.snapshot()
+    this.listeners.forEach((listener) => listener(snapshot))
   }
 
-  /** Describe the current situation in one friendly line. */
-  private report() {
-    if (!this.hasJoined || this.closed || !this.online) return
-    const friends = this.peers.size
-    const sharers = [...this.peers.values()].filter((entry) => entry.stream).length
-    const sharing = Boolean(this.screen)
-    if (friends === 0) {
-      this.events.status(sharing ? 'You’re live, but nobody’s here yet. Send the invite link!' : 'Room ready. Send the invite link to your friends.')
-    } else if (sharing) {
-      const watchers = `${friends} friend${friends === 1 ? '' : 's'} can see your screen.`
-      const also = sharers > 1 ? ' Others are sharing too. Pick whose screen to watch.' : sharers ? ' You’re watching theirs, too.' : ''
-      this.events.status(watchers + also)
-    } else if (sharers) {
-      this.events.status(sharers > 1 ? 'Several friends are sharing. Pick whose screen to watch.' : 'Watching your friend’s screen. Share yours too, if you like.')
-    } else {
-      this.events.status(`${friends} friend${friends === 1 ? ' is' : 's are'} here! Anyone can share a screen.`)
-    }
+  private notify(event: RoomEvent) {
+    this.eventListeners.forEach((listener) => listener(event))
   }
 }

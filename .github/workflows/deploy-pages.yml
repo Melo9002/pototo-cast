@@ -25,8 +25,8 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: npm ci
-      - run: npm run check --workspace server
-      - run: npm test --workspace server
+      - run: npm run check
+      - run: npm test
       - name: Warn when the signaling address is missing
         if: ${{ vars.VITE_SIGNALING_URL == '' }}
         run: echo "::warning::VITE_SIGNALING_URL is not set, so the published site cannot connect anyone. See the README's 'Putting it online'."

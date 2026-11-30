@@ -1,14 +1,22 @@
 {
   "name": "pototo-cast",
   "private": true,
-  "version": "0.1.0",
-  "workspaces": ["client", "server"],
+  "version": "1.1.0",
+  "workspaces": [
+    "client",
+    "server"
+  ],
   "scripts": {
     "dev": "concurrently \"npm run dev --workspace client\" \"npm run dev --workspace server\"",
     "build": "npm run build --workspace client",
-    "check": "npm run check --workspace client && npm run check --workspace server"
+    "check": "npm run check --workspace client && npm run check --workspace server",
+    "test": "npm run test:unit && npm test --workspace server",
+    "test:e2e": "node --test --test-concurrency=1 --test-timeout=120000 tests/e2e.test.mjs",
+    "screenshots": "node scripts/screenshots.mjs",
+    "test:unit": "node --import tsx --test client/test/*.test.ts"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "concurrently": "^9.1.2",
+    "playwright-core": "^1.65.1"
   }
 }
