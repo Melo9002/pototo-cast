@@ -15,6 +15,7 @@ mkdirSync(out, { recursive: true })
 const viewports = {
   desktop: { width: 1600, height: 900 },
   laptop: { width: 1280, height: 720 },
+  wide: { width: 1900, height: 800 },
   narrow: { width: 820, height: 900 },
   mobile: { width: 390, height: 844, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
 }

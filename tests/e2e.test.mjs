@@ -373,6 +373,30 @@ test('settings: focus stays put through live updates; language switches both way
   await Promise.all([melo.close(), ana.close()])
 })
 
+test('the whole picture fits the stage in wide and tall windows (never cropped)', async () => {
+  const roomId = newRoom('fit')
+  const melo = await person('Melo', { roomId, viewport: { width: 1900, height: 800 } }) // wider than 16:9, like a real report
+  const ana = await person('Ana', { roomId, viewport: { width: 900, height: 1000 } }) // taller than 16:9
+  await melo.share()
+  await ana.until(receivingFrom('Melo'), 'stream up')
+  for (const [who, page] of [['sharer, wide window', melo.page], ['viewer, tall window', ana.page]]) {
+    await page.waitForFunction(() => document.querySelector('.stage-video')?.videoWidth > 0)
+    const fit = await page.evaluate(() => {
+      const video = document.querySelector('.stage-video')
+      const stage = document.querySelector('.stage').getBoundingClientRect()
+      const box = video.getBoundingClientRect()
+      // Where the picture lands inside the element with object-fit: contain.
+      const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight)
+      const picture = { width: video.videoWidth * scale, height: video.videoHeight * scale }
+      return { fit: getComputedStyle(video).objectFit, box: { w: box.width, h: box.height }, stage: { w: stage.width, h: stage.height }, picture }
+    })
+    assert.equal(fit.fit, 'contain')
+    assert.ok(fit.box.h <= fit.stage.h + 1 && fit.box.w <= fit.stage.w + 1, `${who}: video box ${JSON.stringify(fit.box)} stays inside stage ${JSON.stringify(fit.stage)}`)
+    assert.ok(fit.picture.height <= fit.stage.h + 1 && fit.picture.width <= fit.stage.w + 1, `${who}: whole picture visible`)
+  }
+  await Promise.all([melo.close(), ana.close()])
+})
+
 test('15: mobile viewers get a layout without sideways scrolling', async () => {
   const roomId = newRoom('mobile')
   const melo = await person('Melo', { roomId })
