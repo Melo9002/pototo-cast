@@ -287,6 +287,63 @@ test('11: signaling restart, then everyone reconnects and the stream comes back'
   await Promise.all([melo.close(), ana.close()])
 })
 
+/**
+ * Pretend the tab sits behind a fullscreen game: the page reports itself hidden and its own
+ * timers crawl (Chrome slows a background tab's timers to about one wake-up a minute).
+ * Automated browsers never do this on their own, so without this the reconnect test would
+ * pass even if recovery depended on the person clicking back into the tab.
+ */
+async function sendToBackground(page) {
+  await page.evaluate(() => {
+    Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => 'hidden' })
+    Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => true })
+    const slow = (real) => (callback, ms, ...args) => real(callback, Math.max(Number(ms) || 0, 60_000), ...args)
+    window.setTimeout = slow(window.setTimeout.bind(window))
+    window.setInterval = slow(window.setInterval.bind(window))
+  })
+  const fired = await page.evaluate(() => new Promise((resolve) => {
+    // A 10 ms page timer must not fire within a second now.
+    setTimeout(() => resolve(true), 10)
+    const start = performance.now()
+    const spin = () => performance.now() - start > 1000 ? resolve(false) : requestAnimationFrame(spin)
+    requestAnimationFrame(spin)
+  }))
+  assert.equal(fired, false, 'page timers are throttled for the test')
+}
+
+const diagnosticLog = (page) => page.evaluate(() => JSON.parse(sessionStorage.getItem('pototo-diag') ?? '[]'))
+
+test('11b: a background tab recovers from a server drop on its own, and the log records it', async () => {
+  const roomId = newRoom('background')
+  const melo = await person('Melo', { roomId })
+  const ana = await person('Ana', { roomId })
+  await melo.share()
+  await ana.share()
+  await ana.until(receivingFrom('Melo'), 'Ana receives Melo')
+  await melo.until(receivingFrom('Ana'), 'Melo receives Ana')
+  // Both alt-tabbed into their games, like Marcos and his brother.
+  await sendToBackground(melo.page)
+  await sendToBackground(ana.page)
+  signal.kill()
+  await melo.until((s) => s.signaling === 'retrying', 'Melo notices the drop')
+  await startSignal()
+  // Page timers now fire at most once a minute, and no "tab visible" wake-up ever comes,
+  // so recovering within seconds proves the background-safe timers are doing the work.
+  const connectedTo = (who) => (s) => s.signaling === 'online' && s.peers.some((p) => p.name === who && p.media === 'connected' && p.sharing)
+  await melo.until(connectedTo('Ana'), 'Melo back with Ana’s stream, without clicking the tab', 20000)
+  await ana.until(connectedTo('Melo'), 'Ana back with Melo’s stream, without clicking the tab', 20000)
+
+  const log = await diagnosticLog(melo.page)
+  const at = (text, from = 0) => log.findIndex((line, index) => index >= from && line.includes(text))
+  const lost = at('server lost')
+  const retry = at('server retry scheduled', lost)
+  const joined = at('server joined', retry)
+  assert.ok(lost >= 0 && retry > lost && joined > retry, `log tells the story in order:\n${log.join('\n')}`)
+  assert.ok(log[lost].includes('[bg]'), 'the log marks events that happened in the background')
+  assert.ok(!log.some((line) => line.includes('Melo') || line.includes('Ana') || line.includes(roomId)), 'no names or room codes in the log')
+  await Promise.all([melo.close(), ana.close()])
+})
+
 test('13: locked rooms turn newcomers away; rooms stay isolated', async () => {
   const roomId = newRoom('lock')
   const melo = await person('Melo', { roomId })

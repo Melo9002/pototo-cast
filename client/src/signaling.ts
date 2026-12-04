@@ -1,3 +1,6 @@
+import { logEvent } from './diagnostics'
+import { after, every } from './timers'
+
 /** `to` addresses one friend; the server stamps relayed messages with `from`. */
 type Routed = { to?: string; from?: string }
 
@@ -37,7 +40,7 @@ const heartbeatMs = 15_000
 
 export class SignalingClient {
   private socket?: WebSocket
-  private heartbeat?: ReturnType<typeof setInterval>
+  private stopBeat?: () => void
   private awaitingPong = false
 
   connect(url: string, roomId: string, onMessage: (message: SignalMessage) => void, onDisconnect: () => void) {
@@ -46,14 +49,14 @@ export class SignalingClient {
       this.socket = socket
       let joined = false
       const fail = (error: Error) => {
-        clearTimeout(timeout)
+        cancelTimeout()
         this.stopHeartbeat()
         if (this.socket === socket) this.socket = undefined
         reject(error)
         socket.close()
       }
-      const timeout = setTimeout(() => fail(new Error('timeout')), joinTimeoutMs)
-      socket.onopen = () => socket.send(JSON.stringify({ type: 'join', roomId }))
+      const cancelTimeout = after(joinTimeoutMs, () => { logEvent('server join timed out'); fail(new Error('timeout')) })
+      socket.onopen = () => { logEvent('server socket open'); socket.send(JSON.stringify({ type: 'join', roomId })) }
       socket.onmessage = (event) => {
         let message: SignalMessage
         try { message = JSON.parse(event.data) as SignalMessage } catch { return }
@@ -61,7 +64,8 @@ export class SignalingClient {
         if (!joined) {
           if (message.type === 'joined') {
             joined = true
-            clearTimeout(timeout)
+            cancelTimeout()
+            logEvent('server joined')
             this.startHeartbeat(socket)
             resolve(message)
             return
@@ -72,8 +76,9 @@ export class SignalingClient {
         }
         onMessage(message)
       }
-      socket.onerror = () => { if (!joined) fail(new Error('unreachable')) }
-      socket.onclose = () => {
+      socket.onerror = () => { logEvent('server socket error'); if (!joined) fail(new Error('unreachable')) }
+      socket.onclose = (event) => {
+        logEvent('server socket closed', `code=${event.code}${event.reason ? ` reason=${event.reason}` : ''}${this.socket === socket ? '' : ' (replaced)'}`)
         this.stopHeartbeat()
         if (this.socket !== socket) return
         this.socket = undefined
@@ -90,28 +95,32 @@ export class SignalingClient {
   private startHeartbeat(socket: WebSocket) {
     this.stopHeartbeat()
     this.awaitingPong = false
-    this.heartbeat = setInterval(() => this.checkAlive(socket), heartbeatMs)
+    this.stopBeat = every(heartbeatMs, () => this.checkAlive(socket))
   }
 
   /** Probe right away (after the tab wakes up or the network comes back). */
   probe() {
     const socket = this.socket
     if (!socket) return
-    if (socket.readyState !== WebSocket.OPEN) { socket.close(); return }
+    if (socket.readyState !== WebSocket.OPEN) { logEvent('server probe found socket not open'); socket.close(); return }
     this.awaitingPong = true
     socket.send(JSON.stringify({ type: 'ping' }))
-    setTimeout(() => { if (this.socket === socket && this.awaitingPong) socket.close() }, 5000)
+    after(5000, () => {
+      if (this.socket !== socket || !this.awaitingPong) return
+      logEvent('server probe unanswered, closing')
+      socket.close()
+    })
   }
 
   private checkAlive(socket: WebSocket) {
-    if (this.awaitingPong) { socket.close(); return }
+    if (this.awaitingPong) { logEvent('server heartbeat unanswered, closing'); socket.close(); return }
     this.awaitingPong = true
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping' }))
   }
 
   private stopHeartbeat() {
-    clearInterval(this.heartbeat)
-    this.heartbeat = undefined
+    this.stopBeat?.()
+    this.stopBeat = undefined
   }
 
   send(message: SignalMessage) {

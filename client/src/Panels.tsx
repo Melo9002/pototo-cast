@@ -4,6 +4,9 @@ import { useI18n, type Key, type Lang } from './i18n'
 import { Segmented, Sheet, SignalBars } from './ui'
 import { hasTurn } from './webrtc'
 import type { DirectionStats } from './stats'
+import { diagnosticsReport } from './diagnostics'
+import { version } from '../package.json'
+import { useState } from 'react'
 
 interface SettingsProps {
   name: string
@@ -118,5 +121,31 @@ export function DiagnosticsPanel({ snapshot, onClose }: { snapshot: RoomSnapshot
     </section>}
     {peers.length === 0 && <p className="help">{t('diagNoFriends')}</p>}
     {peers.map((peer) => <FriendCard key={peer.id} peer={peer} sharing={Boolean(local)} />)}
+    <ConnectionLog />
   </Sheet>
+}
+
+function ConnectionLog() {
+  const { t } = useI18n()
+  const [status, setStatus] = useState<'idle' | 'copied' | 'manual'>('idle')
+  const [text, setText] = useState('')
+  const copy = async () => {
+    const report = diagnosticsReport(version)
+    setText(report)
+    try {
+      await navigator.clipboard.writeText(report)
+      setStatus('copied')
+    } catch {
+      setStatus('manual')
+    }
+  }
+  return <section className="diag-log">
+    <h3>{t('diagLogTitle')}</h3>
+    <p className="help">{t('diagLogHelp')}</p>
+    <button className="small" onClick={() => void copy()}>{status === 'copied' ? `✓ ${t('diagLogCopied')}` : `📋 ${t('diagCopyLog')}`}</button>
+    {status === 'manual' && <>
+      <p className="help" role="status">{t('diagLogManual')}</p>
+      <textarea className="diag-log-text" readOnly value={text} rows={8} onFocus={(event) => event.currentTarget.select()} />
+    </>}
+  </section>
 }

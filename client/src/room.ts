@@ -2,6 +2,8 @@ import { InvalidRoomError, RoomFullError, RoomLockedError, SignalingClient, wake
 import { ScreenPeer } from './webrtc'
 import { captureConstraints, perViewerBitrate, saveQuality, scaleDownFactor, type QualitySettings } from './quality'
 import type { PeerStats } from './stats'
+import { logEvent, peerLabel } from './diagnostics'
+import { after } from './timers'
 
 /** Connection to the PototoCast server (finding friends), not the video itself. */
 export type SignalingState = 'connecting' | 'online' | 'retrying' | 'full' | 'locked' | 'invalid'
@@ -64,7 +66,7 @@ type PeerEntry = {
   sentWatch?: boolean
   everConnected: boolean
   stats?: PeerStats
-  disconnectTimer?: ReturnType<typeof setTimeout>
+  cancelDisconnectTimer?: () => void
 }
 
 const retryDelaysMs = [1000, 2000, 4000, 8000, 15000]
@@ -103,12 +105,16 @@ export class Room {
   private closed = false
   private retries = 0
   private joinCounter = 0
-  private retryTimer?: ReturnType<typeof setTimeout>
+  private cancelRetry?: () => void
   private statsTimer?: ReturnType<typeof setInterval>
   private listeners = new Set<(snapshot: RoomSnapshot) => void>()
   private eventListeners = new Set<(event: RoomEvent) => void>()
-  private readonly onOnline = () => this.wake()
-  private readonly onVisible = () => { if (document.visibilityState === 'visible') this.wake() }
+  private readonly onOnline = () => { logEvent('network online'); this.wake() }
+  private readonly onOffline = () => logEvent('network offline')
+  private readonly onVisible = () => {
+    logEvent(`tab ${document.visibilityState}`)
+    if (document.visibilityState === 'visible') this.wake()
+  }
 
   constructor(readonly id: string, private readonly url: string, private name: string, private quality: QualitySettings) {}
 
@@ -125,7 +131,9 @@ export class Room {
 
   start() {
     wakeSignalingServer(this.url)
+    logEvent('room start')
     window.addEventListener('online', this.onOnline)
+    window.addEventListener('offline', this.onOffline)
     document.addEventListener('visibilitychange', this.onVisible)
     this.statsTimer = setInterval(() => void this.collectStats(), statsIntervalMs)
     void this.connect()
@@ -133,9 +141,11 @@ export class Room {
 
   leave() {
     this.closed = true
-    clearTimeout(this.retryTimer)
+    logEvent('room leave')
+    this.cancelRetry?.()
     clearInterval(this.statsTimer)
     window.removeEventListener('online', this.onOnline)
+    window.removeEventListener('offline', this.onOffline)
     document.removeEventListener('visibilitychange', this.onVisible)
     this.stopTracks()
     this.local = undefined
@@ -194,7 +204,13 @@ export class Room {
     if (!video) { stream.getTracks().forEach((track) => track.stop()); throw new DOMException('No video track', 'NotFoundError') }
     // Games are about motion: prefer smooth frames over pixel-perfect stills.
     if ('contentHint' in video) video.contentHint = 'motion'
-    stream.getAudioTracks().forEach((track) => { if ('contentHint' in track) track.contentHint = 'music' })
+    stream.getAudioTracks().forEach((track) => {
+      if ('contentHint' in track) track.contentHint = 'music'
+      // Marcos saw system audio come and go; these say whether the capture itself stalled.
+      track.addEventListener('mute', () => logEvent('share audio muted by browser'))
+      track.addEventListener('unmute', () => logEvent('share audio unmuted'))
+      track.addEventListener('ended', () => logEvent('share audio ended'))
+    })
     video.addEventListener('ended', () => {
       if (this.local?.stream !== stream) return
       this.stopSharing()
@@ -203,6 +219,7 @@ export class Room {
     const previous = this.local?.stream
     this.local = { stream, hasAudio: stream.getAudioTracks().length > 0, startedAt: this.local?.startedAt ?? Date.now() }
     this.refreshLocalSettings()
+    logEvent(previous ? 'share switched' : 'share started', `surface=${this.local.surface ?? '?'} audio=${this.local.hasAudio}`)
     this.updatePlans()
     this.syncWatching()
     await Promise.all([...this.peers.values()].map(({ peer }) => peer.setScreen(stream)))
@@ -213,6 +230,7 @@ export class Room {
 
   stopSharing() {
     if (!this.local) return
+    logEvent('share stopped')
     this.stopTracks()
     this.local = undefined
     this.peers.forEach(({ peer }) => void peer.setScreen(undefined))
@@ -226,7 +244,8 @@ export class Room {
   wake() {
     if (this.closed) return
     if (this.state === 'retrying') {
-      clearTimeout(this.retryTimer)
+      logEvent('wake: retrying server now')
+      this.cancelRetry?.()
       this.retries = 0
       void this.connect()
       return
@@ -289,13 +308,15 @@ export class Room {
     this.retries += 1
     this.retryInSeconds = Math.round(delay / 1000)
     if (this.retries === 1) wakeSignalingServer(this.url)
+    logEvent('server retry scheduled', `in=${delay}ms attempt=${this.retries}`)
     this.setState('retrying')
-    this.retryTimer = setTimeout(() => void this.connect(), delay)
+    this.cancelRetry = after(delay, () => void this.connect())
   }
 
   private onDisconnect(client: SignalingClient) {
     if (this.closed || this.signaling !== client) return
     this.signaling = undefined
+    logEvent('server lost', `dropping ${this.peers.size} peer connection(s)`)
     // The server tells everyone we left, and reintroduces us to whoever is still here.
     this.peers.forEach((entry) => this.disposePeer(entry))
     this.peers.clear()
@@ -401,8 +422,9 @@ export class Room {
   private onPeerState(peerId: string, peer: ScreenPeer, state: RTCPeerConnectionState) {
     const entry = this.peers.get(peerId)
     if (!entry || entry.peer !== peer) return
+    logEvent(`${peerLabel(peerId)} ${state}`)
     entry.media = mediaStateOf(state)
-    clearTimeout(entry.disconnectTimer)
+    entry.cancelDisconnectTimer?.()
     if (state === 'connected' && !entry.everConnected) {
       entry.everConnected = true
       this.notify({ type: 'first-connection', name: entry.name })
@@ -413,16 +435,18 @@ export class Room {
       this.notify({ type: 'media-failed', name: entry.name })
     }
     if (state === 'disconnected') {
-      entry.disconnectTimer = setTimeout(() => {
-        if (entry.media === 'reconnecting' && !peer.polite) peer.restartIce()
-      }, 4000)
+      entry.cancelDisconnectTimer = after(4000, () => {
+        if (entry.media !== 'reconnecting' || peer.polite) return
+        logEvent(`${peerLabel(peerId)} ice restart (still disconnected)`)
+        peer.restartIce()
+      })
     }
     this.updatePlans()
     this.emit()
   }
 
   private disposePeer(entry: PeerEntry) {
-    clearTimeout(entry.disconnectTimer)
+    entry.cancelDisconnectTimer?.()
     entry.peer.close()
   }
 
